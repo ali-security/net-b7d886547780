@@ -1,0 +1,218 @@
+# Authored for the sealed build: upstream golang.org/x/net has no GitHub
+# Actions CI (it is tested on Go's LUCI builders with `go test ./...`).
+# Builds the module, runs the full test suite on linux/macOS/windows, and
+# packs the proxy module zip (v0.59.0.zip) on the linux leg.
+name: sealed-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated top-level test names to run instead of the full suite"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: build-test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Go version
+        run: go version && go env GOOS GOARCH
+
+      - name: Write test summarizer
+        run: |
+          mkdir -p "$RUNNER_TEMP/summarize"
+          cat > "$RUNNER_TEMP/summarize/main.go" <<'EOF'
+          // Reads `go test -json` from stdin, streams per-package results and
+          // failing-test output, then prints a pass/fail/skip summary with every
+          // skipped test grouped by its skip reason (one line per reason).
+          package main
+
+          import (
+          	"bufio"
+          	"encoding/json"
+          	"fmt"
+          	"os"
+          	"regexp"
+          	"sort"
+          	"strings"
+          )
+
+          type event struct {
+          	Action  string
+          	Package string
+          	Test    string
+          	Output  string
+          }
+
+          func main() {
+          	out := map[string][]string{}
+          	var pass, fail, skip int
+          	var failed []string
+          	skipped := map[string][]string{}
+          	ran := map[string]bool{}
+          	pkgFail := 0
+          	sc := bufio.NewScanner(os.Stdin)
+          	sc.Buffer(make([]byte, 1024*1024), 64*1024*1024)
+          	for sc.Scan() {
+          		line := sc.Bytes()
+          		var e event
+          		if err := json.Unmarshal(line, &e); err != nil {
+          			fmt.Println(string(line))
+          			continue
+          		}
+          		key := e.Package + "." + e.Test
+          		switch e.Action {
+          		case "run":
+          			if e.Test != "" {
+          				ran[strings.SplitN(e.Test, "/", 2)[0]] = true
+          			}
+          		case "output":
+          			if e.Test != "" {
+          				out[key] = append(out[key], e.Output)
+          			} else if strings.HasPrefix(e.Output, "FAIL") || strings.HasPrefix(e.Output, "ok") || strings.HasPrefix(e.Output, "?") || strings.Contains(e.Output, "panic") || strings.Contains(e.Output, "build failed") || strings.HasPrefix(e.Output, "#") {
+          				fmt.Print(e.Output)
+          			}
+          		case "pass":
+          			if e.Test != "" {
+          				pass++
+          			}
+          			delete(out, key)
+          		case "fail":
+          			if e.Test != "" {
+          				fail++
+          				failed = append(failed, key)
+          				fmt.Printf("--- FAIL: %s\n%s", key, strings.Join(out[key], ""))
+          			} else {
+          				pkgFail++
+          			}
+          			delete(out, key)
+          		case "skip":
+          			if e.Test != "" {
+          				skip++
+          				skipped[reason(out[key])] = append(skipped[reason(out[key])], key)
+          			}
+          			delete(out, key)
+          		}
+          	}
+          	missing := 0
+          	for _, want := range os.Args[1:] {
+          		if !ran[want] {
+          			fmt.Printf("SELECTED TEST NEVER RAN: %s\n", want)
+          			missing++
+          		}
+          	}
+          	fmt.Println("==================== SKIPPED TESTS (by reason) ====================")
+          	reasons := make([]string, 0, len(skipped))
+          	for r := range skipped {
+          		reasons = append(reasons, r)
+          	}
+          	sort.Strings(reasons)
+          	for _, r := range reasons {
+          		ts := skipped[r]
+          		sort.Strings(ts)
+          		fmt.Printf("SKIP (%d) reason: %s -> %s\n", len(ts), r, strings.Join(ts, ", "))
+          	}
+          	if len(failed) > 0 {
+          		fmt.Println("FAILED TESTS: " + strings.Join(failed, ", "))
+          	}
+          	fmt.Printf("==================== TEST SUMMARY: %d passed, %d failed, %d skipped (tests+subtests), %d package failures ====================\n", pass, fail, skip, pkgFail)
+          	if fail > 0 || pkgFail > 0 || missing > 0 {
+          		os.Exit(1)
+          	}
+          }
+
+          var fileLine = regexp.MustCompile(`^\s*\S+\.go:\d+: `)
+
+          func reason(lines []string) string {
+          	for _, l := range lines {
+          		t := strings.TrimSpace(l)
+          		if t == "" || strings.HasPrefix(t, "=== ") || strings.HasPrefix(t, "--- SKIP") {
+          			continue
+          		}
+          		return fileLine.ReplaceAllString(t, "")
+          	}
+          	return "(no reason printed)"
+          }
+          EOF
+
+      - name: Build
+        run: go build -v ./...
+
+      - name: Test
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          if [ -n "$TEST_FILTER" ]; then
+            go test -count=1 -json -run "^($(echo "$TEST_FILTER" | tr ' ' '|'))$" ./... \
+              | go run "$RUNNER_TEMP/summarize/main.go" $TEST_FILTER
+          else
+            go test -count=1 -json ./... | go run "$RUNNER_TEMP/summarize/main.go"
+          fi
+
+      - name: Pack module zip
+        if: runner.os == 'Linux'
+        run: |
+          set -x
+          MOD="$RUNNER_TEMP/modsrc"
+          mkdir -p "$MOD" dist
+          # The proxy zip is packed from the module tree; this workflow file is
+          # not part of upstream, so keep .github out of the packed copy.
+          rsync -a --exclude=.git --exclude=.github ./ "$MOD/"
+          mkdir -p "$RUNNER_TEMP/mkzip"
+          cd "$RUNNER_TEMP/mkzip"
+          cat > main.go <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          EOF
+          go mod init example.com/mkzip
+          go get golang.org/x/mod@v0.22.0
+          go run . golang.org/x/net v0.59.0 "$MOD" "$GITHUB_WORKSPACE/dist/v0.59.0.zip"
+          unzip -l "$GITHUB_WORKSPACE/dist/v0.59.0.zip" | tail -3
+
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: module-zip
+          path: dist/v0.59.0.zip
+          if-no-files-found: error
